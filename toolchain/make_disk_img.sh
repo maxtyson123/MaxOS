@@ -1,4 +1,4 @@
-#!/bin/bash
+!/bin/bash
 
 SCRIPTDIR=$(dirname "$BASH_SOURCE")
 PROJECT_ROOT="$(cd "$SCRIPTDIR/.." && pwd)"
