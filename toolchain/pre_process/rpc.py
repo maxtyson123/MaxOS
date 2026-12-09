@@ -130,6 +130,18 @@ class RpcService:
     namespace: Optional[str] = None
     extra_includes: List[str] = field(default_factory=list)
 
+
+@dataclass
+class StructField:
+    cpp_type: str
+    name: str
+    count: int = 1
+
+
+RPC_STRUCTS = {}
+RPC_ENUMS = set()
+RPC_CONSTANTS = {}
+
 # HELPERS
 def log(msg):
     print(f"[rpcgen] {msg}")
@@ -231,34 +243,265 @@ def add_extra_includes(lines: List[str], includes: List[str]):
     for inc in dict.fromkeys(includes):
         lines.append(f"#include {inc}")
 
+
+def normalize_rpc_cpp_type(cpp_type: str) -> str:
+    cpp_type = re.sub(r"\b(const|volatile)\b", "", cpp_type)
+    cpp_type = cpp_type.replace("&", "").strip()
+    cpp_type = re.sub(r"\s*\*\s*", "*", cpp_type)
+    return re.sub(r"\s+", " ", cpp_type).strip()
+
+
+def parse_rpc_structs(include_dir: Path):
+    """Read typedef-struct and enum declarations from a library's headers."""
+    structs = {}
+    enums = set()
+    constants = {}
+    sources = []
+
+    if not include_dir.exists():
+        return structs, enums, constants
+
+    for header in include_dir.rglob("*.h"):
+        try:
+            source = header.read_text()
+        except OSError:
+            continue
+
+        source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+        source = re.sub(r"//.*", "", source)
+        sources.append(source)
+
+        for match in re.finditer(
+            r"\bconstexpr\s+[\w:<>]+\s+(\w+)\s*=\s*(\d+)\s*;",
+            source,
+        ):
+            constants[match.group(1)] = int(match.group(2))
+
+        for match in re.finditer(
+            r"\benum(?:\s+class)?\s+(\w+)(?:\s*:\s*[\w:]+)?\s*\{",
+            source,
+        ):
+            enums.add(match.group(1))
+
+    struct_pattern = re.compile(
+        r"\btypedef\s+struct\b([^{}]*)\{([^{}]*)\}\s*(\w+)\s*;",
+        re.S,
+    )
+
+    for source in sources:
+        for match in struct_pattern.finditer(source):
+            prefix, body, alias = match.groups()
+            tag_words = re.findall(r"\b[A-Za-z_]\w*\b", prefix)
+            tag = tag_words[-1] if tag_words else None
+            fields = []
+
+            for declaration in body.split(";"):
+                declaration = declaration.strip()
+                if not declaration:
+                    continue
+
+                array = re.search(r"\[\s*(\w+)\s*\]", declaration)
+                count = 1
+                if array:
+                    count_name = array.group(1)
+                    if count_name.isdigit():
+                        count = int(count_name)
+                    elif count_name in constants:
+                        count = constants[count_name]
+                    else:
+                        raise ValueError(
+                            f"Unknown array size '{count_name}' in struct '{alias}'"
+                        )
+                    declaration = (
+                        declaration[:array.start()] + declaration[array.end():]
+                    )
+
+                # Bitfields are transmitted as their declared underlying type.
+                declaration = re.sub(r"\s*:\s*\d+\s*$", "", declaration)
+                field = re.fullmatch(r"(.+?)\s+([A-Za-z_]\w*)", declaration)
+                if not field:
+                    continue
+
+                cpp_type = normalize_rpc_cpp_type(field.group(1))
+                field_name = field.group(2)
+                fields.append(StructField(cpp_type, field_name, count))
+
+            structs[alias] = fields
+            if tag:
+                structs[tag] = fields
+
+    return structs, enums, constants
+
+
+def find_rpc_struct(cpp_type: str):
+    cpp_type = normalize_rpc_cpp_type(cpp_type)
+    if "*" in cpp_type:
+        return None
+    short_name = cpp_type.split("::")[-1]
+    return RPC_STRUCTS.get(cpp_type, RPC_STRUCTS.get(short_name))
+
+
+def rpc_scalar_codec(cpp_type: str):
+    """Return (wire C++ type, push method, get method) for supported scalars."""
+    cpp_type = normalize_rpc_cpp_type(cpp_type)
+    short_name = cpp_type.split("::")[-1]
+
+    # Byte spans are already a supported length+data RPC value. Do not send
+    # their internal pointer as a struct field.
+    if short_name in ("byte_span_t", "ByteSpan"):
+        return None, "push_bytes", "get_bytes"
+
+    integer_types = {
+        "uint8_t": ("uint32_t", "push_uint32", "get_uint32"),
+        "uint16_t": ("uint32_t", "push_uint32", "get_uint32"),
+        "int8_t": ("int32_t", "push_int32", "get_int32"),
+        "int16_t": ("int32_t", "push_int32", "get_int32"),
+        "unsigned": ("uint32_t", "push_uint32", "get_uint32"),
+        "unsigned int": ("uint32_t", "push_uint32", "get_uint32"),
+        "unsigned short": ("uint32_t", "push_uint32", "get_uint32"),
+        "unsigned char": ("uint32_t", "push_uint32", "get_uint32"),
+        "short": ("int32_t", "push_int32", "get_int32"),
+        "signed char": ("int32_t", "push_int32", "get_int32"),
+        "size_t": ("uint64_t", "push_uint64", "get_uint64"),
+        "uintptr_t": ("uint64_t", "push_uint64", "get_uint64"),
+    }
+    if cpp_type in integer_types:
+        return integer_types[cpp_type]
+
+    # Enum fields are represented as uint32 and cast back on receipt.
+    if short_name in RPC_ENUMS:
+        return "uint32_t", "push_uint32", "get_uint32"
+
+    idl_type = cpp_type_to_idl(cpp_type)
+    push_fn = PUSH_FUNC_MAP.get(idl_type)
+    get_fn = GET_FUNC_MAP.get(idl_type)
+    if not push_fn or not get_fn:
+        return None
+
+    wire_types = {
+        "bool": "bool",
+        "uint32": "uint32_t",
+        "uint64": "uint64_t",
+        "int32": "int32_t",
+        "int64": "int64_t",
+        "mstring": None,
+        "bytes": None,
+    }
+    return wire_types.get(idl_type), push_fn, get_fn
+
+
+def emit_rpc_push(lines, container: str, access: str, expression: str,
+                  cpp_type: str, stack=()):
+    """Flatten a scalar or struct into sequential ArgList push calls."""
+    fields = find_rpc_struct(cpp_type)
+    if fields is not None:
+        struct_name = normalize_rpc_cpp_type(cpp_type)
+        if struct_name in stack:
+            raise ValueError(f"Recursive RPC struct '{struct_name}'")
+
+        count = 0
+        for field in fields:
+            for index in range(field.count):
+                member = f"{expression}.{field.name}"
+                if field.count > 1:
+                    member += f"[{index}]"
+                used = emit_rpc_push(
+                    lines, container, access, member, field.cpp_type,
+                    stack + (struct_name,),
+                )
+                if used is None:
+                    raise ValueError(
+                        f"Unsupported RPC field '{struct_name}.{field.name}' "
+                        f"of type '{field.cpp_type}'"
+                    )
+                count += used
+        return count
+
+    codec = rpc_scalar_codec(cpp_type)
+    if codec is None:
+        return None
+
+    wire_type, push_fn, _ = codec
+    value = expression
+    if wire_type is not None:
+        value = f"static_cast<{wire_type}>({expression})"
+    lines.append(f"    {container}{access}{push_fn}({value});")
+    return 1
+
+
+def emit_rpc_get(lines, container: str, access: str, target: str,
+                 cpp_type: str, wire_index: int, stack=()):
+    """Rebuild a scalar or struct from sequential ArgList get calls."""
+    fields = find_rpc_struct(cpp_type)
+    if fields is not None:
+        struct_name = normalize_rpc_cpp_type(cpp_type)
+        if struct_name in stack:
+            raise ValueError(f"Recursive RPC struct '{struct_name}'")
+
+        for field in fields:
+            for index in range(field.count):
+                member = f"{target}.{field.name}"
+                if field.count > 1:
+                    member += f"[{index}]"
+                wire_index = emit_rpc_get(
+                    lines, container, access, member, field.cpp_type,
+                    wire_index, stack + (struct_name,),
+                )
+        return wire_index
+
+    codec = rpc_scalar_codec(cpp_type)
+    if codec is None:
+        raise ValueError(f"Unsupported RPC field type '{cpp_type}'")
+
+    wire_type, _, get_fn = codec
+    value = f"{container}{access}{get_fn}({wire_index})"
+    target_type = normalize_rpc_cpp_type(cpp_type)
+    if wire_type is not None and target_type != wire_type:
+        value = f"static_cast<{cpp_type}>({value})"
+    lines.append(f"    {target} = {value};")
+    return wire_index + 1
+
+
 def extract_arguments(function: RpcMethod, lines: List[str], get: bool = True, start_index: int = 0) -> List[str]:
 
     access = "->" if get else "."
 
     call_args = []
+    wire_index = start_index
     for i, arg in enumerate(function.args):
 
-        # Get the operation
-        fn = GET_FUNC_MAP.get(arg.type_idl) if get else PUSH_FUNC_MAP.get(arg.type_idl)
-        fn_param = i + start_index if get else arg.name
-        fn_result = f" {idl_to_cpp(arg.type_idl)} {arg.name} = " if get else ""
+        cpp_type = idl_to_cpp(arg.type_idl)
+        is_struct = find_rpc_struct(cpp_type) is not None
+        is_scalar = rpc_scalar_codec(cpp_type) is not None
 
-        # Get the arg
-        if fn:
-            lines.append(f"    {fn_result}_args{access}{fn}({fn_param});")
+        if is_struct or is_scalar:
+            if get:
+                lines.append(f"    {cpp_type} {arg.name}{{}};")
+                wire_index = emit_rpc_get(
+                    lines, "_args", "->", arg.name, cpp_type, wire_index
+                )
+            else:
+                used = emit_rpc_push(
+                    lines, "_args", ".", arg.name, cpp_type
+                )
+                if used is None:
+                    raise ValueError(f"Unable to serialize RPC argument '{arg.name}'")
+                wire_index += used
+
             call_args.append(arg.name)
             continue
 
         # Cant get the arg easily, fallback to blob
+        fn_param = arg.name
         if get:
-            cpp_type = idl_to_cpp(arg.type_idl)
             blob_name = f"_{arg.name}_blob"
-            lines.append(f"    const void* {blob_name} = _args->get_blob({i + start_index}); // custom arg; fallback to blob")
+            lines.append(f"    const void* {blob_name} = _args->get_blob({wire_index}); // custom arg; fallback to blob")
             lines.append(f"    {cpp_type} {arg.name} = {default_cpp_value_expr(cpp_type)};")
             lines.append(f"    if ({blob_name} != nullptr) {arg.name} = *(({cpp_type} const*){blob_name});")
         else:
             lines.append(f"    _args.push_blob(&{fn_param}, sizeof({idl_to_cpp(arg.type_idl)})); // custom arg; fallback to blob")
 
+        wire_index += 1
         call_args.append(arg.name)
     return call_args
 
@@ -884,6 +1127,10 @@ def generate_service_class_files(service: RpcService, output_inc: Path, output_s
             push_fn = PUSH_FUNC_MAP.get(cpp_type_to_idl(return_value))
             if push_fn:
                 srv_cpp_lines.append(f"    _returns->{push_fn}(_ret);")
+            elif find_rpc_struct(return_value) is not None:
+                emit_rpc_push(
+                    srv_cpp_lines, "_returns", "->", "_ret", return_value
+                )
             else:
                 srv_cpp_lines.append(f"    _returns->push_blob(&_ret, sizeof({return_value}));")
             srv_cpp_lines.append("}")
@@ -928,6 +1175,12 @@ def generate_service_class_files(service: RpcService, output_inc: Path, output_s
             get_fn = GET_FUNC_MAP.get(cpp_type_to_idl(return_value))
             if get_fn:
                 cli_cpp_lines.append(f"    return _returns.{get_fn}(0);")
+            elif find_rpc_struct(return_value) is not None:
+                cli_cpp_lines.append(f"    {return_value} _ret{{}};")
+                emit_rpc_get(
+                    cli_cpp_lines, "_returns", ".", "_ret", return_value, 0
+                )
+                cli_cpp_lines.append("    return _ret;")
             else:
                 cli_cpp_lines.append("    const void* _ret_blob = _returns.get_blob(0);")
                 cli_cpp_lines.append(f"    if (_ret_blob != nullptr) return *(({return_value} const*)_ret_blob);")
@@ -1270,6 +1523,8 @@ def generate_server_source(service: RpcService, output_path: Path, include_prefi
                 push_fn = PUSH_FUNC_MAP.get(r_type)
                 if push_fn:
                     lines.append(f"    _returns->{push_fn}(_ret.v{i});")
+                elif find_rpc_struct(r_type) is not None:
+                    emit_rpc_push(lines, "_returns", "->", f"_ret.v{i}", r_type)
                 else:
                     lines.append(f"    _returns->push_blob(&_ret.v{i}, sizeof({idl_to_cpp(r_type)}));")
         elif function.cpp_return_type == "void":
@@ -1279,6 +1534,10 @@ def generate_server_source(service: RpcService, output_path: Path, include_prefi
             push_fn = PUSH_FUNC_MAP.get(function.return_types[0])
             if push_fn:
                 lines.append(f"    _returns->{push_fn}(_ret);")
+            elif find_rpc_struct(function.return_types[0]) is not None:
+                emit_rpc_push(
+                    lines, "_returns", "->", "_ret", function.return_types[0]
+                )
             else:
                 lines.append(f"    _returns->push_blob(&_ret, sizeof({function.cpp_return_type}));")
         lines.append("}")
@@ -1327,11 +1586,15 @@ def generate_server_source(service: RpcService, output_path: Path, include_prefi
         lines.append(f'    for (auto& ep : (*g_event_subscribers)["{event.name}"]) {{')
         lines.append( "        ArgList _args;")
         for arg in event.args:
-            push_fn = arg.push_func if arg.push_func else "push_blob"
-            if push_fn:
-                lines.append(f"        _args.{push_fn}({arg.name});")
+            cpp_type = idl_to_cpp(arg.type_idl)
+            if find_rpc_struct(cpp_type) is not None or rpc_scalar_codec(cpp_type) is not None:
+                emit_rpc_push(lines, "_args", ".", arg.name, cpp_type)
             else:
-                lines.append(f"        _args.push_blob(&{arg.name}, sizeof({arg.type_cpp}));")
+                push_fn = arg.push_func if arg.push_func else "push_blob"
+                if push_fn:
+                    lines.append(f"        _args.{push_fn}({arg.name});")
+                else:
+                    lines.append(f"        _args.push_blob(&{arg.name}, sizeof({arg.type_cpp}));")
         lines.append(f'        rpc_call(ep.c_str(), "{event.name}", &_args, nullptr, (size_t)RPCMEssageFlags::ONE_WAY);')
         lines.append( "    }")
         lines.append( "}")
@@ -1386,19 +1649,33 @@ def generate_client_source(service: RpcService, output_path: Path, include_prefi
         # Handle returns
         if function.is_multireturn:
             lines.append(f"    {function.cpp_return_type} _ret{{}};")
+            wire_index = 0
             for i, r_type in enumerate(function.return_types):
                 get_fn = GET_FUNC_MAP.get(r_type)
                 if get_fn:
-                    lines.append(f"    _ret.v{i} = _returns.{get_fn}({i});")
+                    lines.append(f"    _ret.v{i} = _returns.{get_fn}({wire_index});")
+                    wire_index += 1
+                elif find_rpc_struct(r_type) is not None:
+                    wire_index = emit_rpc_get(
+                        lines, "_returns", ".", f"_ret.v{i}", r_type, wire_index
+                    )
                 else:
                     field_type = idl_to_cpp(r_type)
-                    lines.append(f"    const void* _ret_blob_{i} = _returns.get_blob({i});")
+                    lines.append(f"    const void* _ret_blob_{i} = _returns.get_blob({wire_index});")
                     lines.append(f"    if (_ret_blob_{i} != nullptr) _ret.v{i} = *(({field_type} const*)_ret_blob_{i});")
+                    wire_index += 1
             lines.append("    return _ret;")
         elif function.cpp_return_type != "void":
             get_fn = GET_FUNC_MAP.get(function.return_types[0])
             if get_fn:
                 lines.append(f"    return _returns.{get_fn}(0);")
+            elif find_rpc_struct(function.return_types[0]) is not None:
+                return_type = function.return_types[0]
+                lines.append(f"    {return_type} _ret{{}};")
+                emit_rpc_get(
+                    lines, "_returns", ".", "_ret", return_type, 0
+                )
+                lines.append("    return _ret;")
             else:
                 lines.append("    const void* _ret_blob = _returns.get_blob(0);")
                 lines.append(f"    if (_ret_blob != nullptr) return *(({function.cpp_return_type} const*)_ret_blob);")
@@ -1492,6 +1769,14 @@ def process_file(file_path: Path):
     except Exception as e:
         log(f"[ERROR] Failed to parse {file_path}: {e}")
         return
+
+    global RPC_STRUCTS, RPC_ENUMS, RPC_CONSTANTS
+    include_dir = file_path.parent / "include"
+    RPC_STRUCTS, RPC_ENUMS, RPC_CONSTANTS = parse_rpc_structs(include_dir)
+    log(
+        f"  Loaded {len(RPC_STRUCTS)} struct aliases and "
+        f"{len(RPC_ENUMS)} enums from {include_dir}"
+    )
 
     log(f"  Service class: {service.name}")
     log(f"  Path:    {service.path_raw}")
