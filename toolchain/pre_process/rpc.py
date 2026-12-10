@@ -139,7 +139,7 @@ class StructField:
 
 
 RPC_STRUCTS = {}
-RPC_ENUMS = set()
+RPC_ENUMS = {}
 RPC_CONSTANTS = {}
 
 # HELPERS
@@ -251,10 +251,25 @@ def normalize_rpc_cpp_type(cpp_type: str) -> str:
     return re.sub(r"\s+", " ", cpp_type).strip()
 
 
+def enclosing_namespace(source: str, pos: int) -> str:
+    """Namespace (e.g. 'LibDriver::HardwareCommunication') that position `pos` is inside."""
+    stack = []
+    for m in re.finditer(r"\bnamespace\s+([\w:]+)\s*\{|\{|\}", source[:pos]):
+        token = m.group(0)
+        if token == "}":
+            if stack:
+                stack.pop()
+        elif token == "{":
+            stack.append(None)          # struct/enum/function body
+        else:
+            stack.append(m.group(1))    # namespace X {
+    return "::".join(name for name in stack if name)
+
+
 def parse_rpc_structs(include_dir: Path):
     """Read typedef-struct and enum declarations from a library's headers."""
     structs = {}
-    enums = set()
+    enums = {}
     constants = {}
     sources = []
 
@@ -281,7 +296,8 @@ def parse_rpc_structs(include_dir: Path):
             r"\benum(?:\s+class)?\s+(\w+)(?:\s*:\s*[\w:]+)?\s*\{",
             source,
         ):
-            enums.add(match.group(1))
+            ns = enclosing_namespace(source, match.start())
+            enums[match.group(1)] = f"{ns}::{match.group(1)}" if ns else match.group(1)
 
     struct_pattern = re.compile(
         r"\btypedef\s+struct\b([^{}]*)\{([^{}]*)\}\s*(\w+)\s*;",
@@ -424,7 +440,7 @@ def emit_rpc_push(lines, container: str, access: str, expression: str,
     wire_type, push_fn, _ = codec
     value = expression
     if wire_type is not None:
-        value = f"static_cast<{wire_type}>({expression})"
+        value = f"({wire_type})({expression})"
     lines.append(f"    {container}{access}{push_fn}({value});")
     return 1
 
@@ -457,7 +473,8 @@ def emit_rpc_get(lines, container: str, access: str, target: str,
     value = f"{container}{access}{get_fn}({wire_index})"
     target_type = normalize_rpc_cpp_type(cpp_type)
     if wire_type is not None and target_type != wire_type:
-        value = f"static_cast<{cpp_type}>({value})"
+        cast_type = RPC_ENUMS.get(cpp_type.split("::")[-1], cpp_type)
+        value = f"({cast_type})({value})"
     lines.append(f"    {target} = {value};")
     return wire_index + 1
 
