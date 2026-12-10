@@ -164,7 +164,7 @@ USERSPACE_GDB=0
 if [ "$USERSPACE_GDB" -eq 1 ]; then
   SERIAL='tcp:0.0.0.0:5555,server,nowait'
 else
-  SERIAL='stdio'
+  SERIAL='mon:stdio'
 fi
 
 # Create the args
