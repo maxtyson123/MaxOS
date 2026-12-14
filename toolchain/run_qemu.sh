@@ -132,7 +132,7 @@ fi
 PORT_FORWARDING=""
 if [ -n "$PORT_FORWARDING_HOST" ] && [ -n "$PORT_FORWARDING_GUEST" ]; then
   msg "Setting up port forwarding: Host $PORT_FORWARDING_HOST -> Guest $PORT_FORWARDING_GUEST"
-  PORT_FORWARDING="-net user,hostfwd=tcp::$PORT_FORWARDING_HOST-:$PORT_FORWARDING_GUEST"
+  PORT_FORWARDING=",hostfwd=tcp::$PORT_FORWARDING_HOST-:$PORT_FORWARDING_GUEST"
 fi
 
 # Check if we are debugging
@@ -178,8 +178,9 @@ QEMU_ARGS="$QEMU_ARGS $DEBUG"                                           # Enable
 QEMU_ARGS="$QEMU_ARGS $ACCELERATOR"                                     # Enable acceleration
 QEMU_ARGS="$QEMU_ARGS -vga std"
 QEMU_ARGS="$QEMU_ARGS $DISPLAY_TYPE"                                    # Enable display
-QEMU_ARGS="$QEMU_ARGS -net nic,model=$NETWORK_DEVICE"                   # Add a network device
-QEMU_ARGS="$QEMU_ARGS $PORT_FORWARDING"                                 # Add port forwarding
+QEMU_ARGS="$QEMU_ARGS -netdev user,id=n0$PORT_FORWARDING"
+QEMU_ARGS="$QEMU_ARGS -device $NETWORK_DEVICE,netdev=n0"
+QEMU_ARGS="$QEMU_ARGS -object filter-dump,id=f0,netdev=n0,file=net.pcap"
 QEMU_ARGS="$QEMU_ARGS $BOOT_DEVICE"
 QEMU_ARGS="$QEMU_ARGS -no-reboot -no-shutdown"                          # Don't reboot or shutdown on exit
 #QEMU_ARGS="$QEMU_ARGS -vga virtio"                                      # Use virtio for graphics
