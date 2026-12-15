@@ -58,6 +58,9 @@ CPP_TO_IDL = {
     "int64_t": "int64",
     "string": "mstring",
     "MaxOS::common::ByteSpan": "bytes",
+    "MaxOS::common::byte_span_t": "bytes",
+    "byte_span_t": "bytes",
+    "ByteSpan": "bytes",
 }
 
 # CLASSES
@@ -65,6 +68,7 @@ CPP_TO_IDL = {
 class Argument:
     type_idl: str
     name: str
+    direction: str = "in"
 
     @property
     def type_cpp(self) -> str:
@@ -536,18 +540,22 @@ def parse_args(args_str: str) -> List[Argument]:
     parts = [p.strip() for p in args_str.split(',') if p.strip()]
     for part in parts:
 
-        # Split by spaces
+        # Direction modifiers are metadata; the C++ method still receives a ByteSpan.
         tokens = part.split()
+        direction = "in"
+        if tokens and tokens[0] == "inout":
+            direction = tokens.pop(0)
+
         if len(tokens) >= 2:
             type_tok = " ".join(tokens[:-1])
             name_tok = tokens[-1]
             idl = cpp_type_to_idl(type_tok)
-            args.append(Argument(type_idl=idl, name=name_tok))
+            args.append(Argument(type_idl=idl, name=name_tok, direction=direction))
         elif len(tokens) == 1:
             # only a type, create auto name
             type_tok = tokens[0]
             idl = cpp_type_to_idl(type_tok)
-            args.append(Argument(type_idl=idl, name="arg0"))
+            args.append(Argument(type_idl=idl, name="arg0", direction=direction))
     return args
 
 def parse_class_header(header_path: Path, class_name: str) -> Dict[str, Tuple[str, List[Tuple[str,str]]]]:
@@ -756,13 +764,32 @@ def generate_service_class_files(service: RpcService, output_inc: Path, output_s
         ret_type_cpp, params = parsed_functions[function.name]
 
         # Convert the c++ types into idl types
+        declared_args = {arg.name: arg for arg in function.args}
         args = []
         for (ptype, pname) in params:
-            args.append(Argument(type_idl=cpp_type_to_idl(ptype), name=pname))
+            declared = declared_args.get(pname)
+            direction = declared.direction if declared else "in"
+            args.append(Argument(
+                type_idl=cpp_type_to_idl(ptype),
+                name=pname,
+                direction=direction,
+            ))
 
-        # Save the idl typed info back into the function
+        # Save the C++ signature while retaining IDL direction annotations.
         function.args = args
         function.return_types = [sanitize_cpp_type(ret_type_cpp)]
+
+        # This implementation currently supports inout byte spans on void RPCs.
+        for arg in function.args:
+            if arg.direction == "inout":
+                if cpp_type_to_idl(arg.type_cpp) != "bytes":
+                    raise ValueError(
+                        f"inout is currently supported only for bytes: {function.name}.{arg.name}"
+                    )
+                if function.cpp_return_type != "void":
+                    raise ValueError(
+                        f"inout is currently supported only on void RPCs: {function.name}"
+                    )
 
     # Files to be generated
     class_lower = class_name.lower()
@@ -1132,6 +1159,9 @@ def generate_service_class_files(service: RpcService, output_inc: Path, output_s
             # Void function
             if function.cpp_return_type == "void" or (len(function.return_types) == 1 and function.return_types[0].lower() == "void"):
                 srv_cpp_lines.append(f"     driver->{function.name}({', '.join(call_args)});")
+                for arg in function.args:
+                    if arg.direction == "inout":
+                        srv_cpp_lines.append(f"     _returns->push_bytes({arg.name});")
                 srv_cpp_lines.append("}")
                 srv_cpp_lines.append("")
                 continue
@@ -1179,6 +1209,20 @@ def generate_service_class_files(service: RpcService, output_inc: Path, output_s
             call_args = extract_arguments(function, cli_cpp_lines, get=False)
             if len(call_args): cli_cpp_lines.append("")
             cli_cpp_lines.append(f'    rpc_call(m_id.c_str(), "{function.name}", &_args, &_returns, 0);')
+
+            inout_args = [arg for arg in function.args if arg.direction == "inout"]
+            for index, arg in enumerate(inout_args):
+                returned = f"rpc_out_{arg.name}_{index}"
+                copy_size = f"rpc_copy_size_{index}"
+                copy_index = f"rpc_copy_index_{index}"
+                cli_cpp_lines.extend([
+                    f"    auto {returned} = _returns.get_bytes({index});",
+                    f"    if ({returned}.data != nullptr && {arg.name}.data != nullptr) {{",
+                    f"        size_t {copy_size} = {returned}.size < {arg.name}.size ? {returned}.size : {arg.name}.size;",
+                    f"        for (size_t {copy_index} = 0; {copy_index} < {copy_size}; ++{copy_index})",
+                    f"            {arg.name}.data[{copy_index}] = {returned}.data[{copy_index}];",
+                    "    }",
+                ])
 
             # No return
             if function.cpp_return_type == "void" or (len(function.return_types) == 1 and function.return_types[0].lower() == "void"):
