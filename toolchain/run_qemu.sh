@@ -172,7 +172,7 @@ QEMU_ARGS=""
 QEMU_ARGS="$QEMU_ARGS -m 4G"                                            # 4 GB Ram
 QEMU_ARGS="$QEMU_ARGS -smp cores=4"                                     # 4 cores
 QEMU_ARGS="$QEMU_ARGS -serial $SERIAL"                                  # Use stdio for serial
-#QEMU_ARGS="$QEMU_ARGS -monitor telnet::45454,server,nowait"             # Use telnet for monitor
+QEMU_ARGS="$QEMU_ARGS -monitor telnet::45454,server,nowait"             # Use telnet for monitor
 QEMU_ARGS="$QEMU_ARGS $DEBUG_LOGS"                        # Debug interrupts
 QEMU_ARGS="$QEMU_ARGS $DEBUG"                                           # Enable debugging
 QEMU_ARGS="$QEMU_ARGS $ACCELERATOR"                                     # Enable acceleration
