@@ -1,8 +1,6 @@
 <!-- Improved compatibility of back to top link: See: https://github.com/maxtyson123/MaxOS/pull/73 -->
 <a name="readme-top"></a>
 
-
-
 <!-- PROJECT SHIELDS -->
 <!--
 *** I'm using markdown "reference style" links for readability.
@@ -241,7 +239,7 @@ No user usage so far (userland will be added in the future)
 - [x] Reorganise project (central repo that points to org sub repos - unifies documentation for each subrepo and build etc)
 - [x] Move networking to userspace (& rewrite, fix)
 - [ ] Porting & Dynamically Linking Libc
-- [ ] Proper error system
+- [ ] Proper error & attr system
 - [ ] Clean up ALL Todos
 
 #### Userland
