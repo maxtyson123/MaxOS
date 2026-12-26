@@ -13,7 +13,7 @@ BOOT_DIR="$SCRIPTDIR/../filesystem/0/boot/"
 INIT_DIR="$SCRIPTDIR/../filesystem/0/boot/initrd/"
 
 # Bootscript maps 8MB of kernel memory so ensure that the elf file is less than 8MB (todo: I think I changed this)
-KERNEL_SIZE=$($STAT_EXC -c %s "$BOOT_DIR/MaxOSk64")
+KERNEL_SIZE=$($STAT_EXC -c %s "$BOOT_DIR/MaxOS64k")
 if [ "$KERNEL_SIZE" -gt 8000000 ]; then
   fail "Error: Kernel size is greater than 8MB. Please reduce the kernel size. Or increase the size of the boot script. Kernel size: ${KERNEL_SIZE} bytes"
 fi
@@ -21,7 +21,7 @@ fi
 DESTINATION="$MOUNT_DIR/0"
 
 # Create the inital ram disk
-INIT_FILE="$(cd "$SCRIPTDIR/../filesystem/0/boot" && pwd)/maxos.initrd"
+INIT_FILE="$(cd "$SCRIPTDIR/../filesystem/0/boot" && pwd)/MaxOS64d"
 rm -f "$INIT_FILE"
 ls $INIT_DATA >/dev/null 2>&1 || fail "Cant find init files: $INIT_DIR/*"
 ( cd "$INIT_DIR" && tar -cf "$INIT_FILE" --no-xattrs * )
