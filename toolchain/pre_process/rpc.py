@@ -1634,7 +1634,7 @@ def generate_server_source(service: RpcService, output_path: Path, include_prefi
     lines.append("")
     lines.append("    g_event_subscribers = new MaxOS::common::Map<mstring, MaxOS::common::Vector<mstring>>();")
     for event in service.events:
-        lines.append(f"    g_event_subscribers -> insert(\"{event.name}\", {"{}"});")
+        lines.append(f'g_event_subscribers->insert("{event.name}", {{ {{}} }});')
     lines.append("")
     lines.append(f'    return create_endpoint("{service.name}");')
     lines.append("}")
